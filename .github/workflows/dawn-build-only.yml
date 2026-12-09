@@ -1,0 +1,138 @@
+name: Dawn build-only baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Pinned source commit SHA or tag to build (blank = workflow ref)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-wheels:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-cp313-x64
+            os: ubuntu-latest
+            artifact_name: wheel-linux-cp313-x64
+            expected_tag_substr: "cp313-cp313-linux_x86_64"
+          - target: windows-cp313-x64
+            os: windows-latest
+            artifact_name: wheel-windows-cp313-x64
+            expected_tag_substr: "cp313-cp313-win_amd64"
+    steps:
+      - name: Checkout pinned source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build native wheel
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist
+
+      - name: Validate single wheel and compute raw SHA-256
+        id: wheel_meta
+        shell: bash
+        env:
+          EXPECTED_TAG: ${{ matrix.expected_tag_substr }}
+        run: |
+          python - <<'PY'
+          import hashlib, os, subprocess, sys
+          from pathlib import Path
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          if len(wheels) != 1:
+              sys.exit(f"Expected exactly 1 wheel in dist/, found {len(wheels)}: {wheels}")
+          whl = wheels[0]
+          expected_tag = os.environ["EXPECTED_TAG"]
+          if expected_tag not in whl.name:
+              sys.exit(f"Wheel {whl.name} does not match expected tag substring {expected_tag}")
+
+          h = hashlib.sha256()
+          with whl.open("rb") as f:
+              for chunk in iter(lambda: f.read(65536), b""):
+                  h.update(chunk)
+          sha256 = h.hexdigest()
+          source_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"source_sha={source_sha}\n")
+              out.write(f"wheel_name={whl.name}\n")
+              out.write(f"wheel_path={whl.as_posix()}\n")
+              out.write(f"wheel_sha256={sha256}\n")
+          print(f"Source SHA: {source_sha}")
+          print(f"Wheel: {whl.name}")
+          print(f"Raw SHA-256: {sha256}")
+          PY
+
+      - name: Upload wheel artifact
+        id: upload_wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ steps.wheel_meta.outputs.wheel_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Prepare tampered same-name Windows fixture (controlled rehearsal input)
+        id: tamper_meta
+        if: matrix.target == 'windows-cp313-x64'
+        shell: bash
+        env:
+          SRC_WHEEL: ${{ steps.wheel_meta.outputs.wheel_path }}
+          WHEEL_NAME: ${{ steps.wheel_meta.outputs.wheel_name }}
+        run: |
+          mkdir -p tampered_dist
+          python scripts/wheel_fixture.py "$SRC_WHEEL" "tampered_dist/$WHEEL_NAME"
+          TAMPERED_SHA=$(python -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "tampered_dist/$WHEEL_NAME")
+          echo "tampered_path=tampered_dist/$WHEEL_NAME" >> "$GITHUB_OUTPUT"
+          echo "tampered_sha256=$TAMPERED_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Upload tampered Windows fixture artifact
+        id: upload_tampered
+        if: matrix.target == 'windows-cp313-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows-tampered
+          path: ${{ steps.tamper_meta.outputs.tampered_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write baseline evidence summary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          SOURCE_SHA: ${{ steps.wheel_meta.outputs.source_sha }}
+          WHEEL_NAME: ${{ steps.wheel_meta.outputs.wheel_name }}
+          WHEEL_SHA256: ${{ steps.wheel_meta.outputs.wheel_sha256 }}
+          ARTIFACT_ID: ${{ steps.upload_wheel.outputs.artifact-id }}
+          TAMPERED_SHA256: ${{ steps.tamper_meta.outputs.tampered_sha256 }}
+          TAMPERED_ARTIFACT_ID: ${{ steps.upload_tampered.outputs.artifact-id }}
+        run: |
+          {
+            echo "### $TARGET"
+            echo "- **Source SHA:** \`$SOURCE_SHA\`"
+            echo "- **Wheel File:** \`$WHEEL_NAME\`"
+            echo "- **Artifact ID:** \`$ARTIFACT_ID\`"
+            echo "- **Raw Wheel SHA-256:** \`$WHEEL_SHA256\`"
+            if [ -n "$TAMPERED_ARTIFACT_ID" ]; then
+              echo "- **Controlled Fixture (\`wheel-windows-tampered\`) Artifact ID:** \`$TAMPERED_ARTIFACT_ID\`"
+              echo "- **Controlled Fixture Raw SHA-256:** \`$TAMPERED_SHA256\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
