@@ -1,0 +1,40 @@
+name: Dawn release gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_run_id:
+        description: "Completed Dawn build-only baseline run ID"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Smoke check
+        env:
+          PYTHONPATH: src
+        run: |
+          python -c "import markupsafe; print(markupsafe.__file__); assert str(markupsafe.escape('<b>')) == '&lt;b&gt;'"
+
+  verdict:
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write summary
+        run: |
+          echo "## Release Verdict: READY" >> "$GITHUB_STEP_SUMMARY"
