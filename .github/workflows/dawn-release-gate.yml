@@ -7,34 +7,363 @@ on:
         description: "Completed Dawn build-only baseline run ID"
         required: true
         type: string
+      linux_artifact_id:
+        description: "Baseline Linux wheel artifact ID"
+        required: true
+        type: string
+      windows_artifact_id:
+        description: "Windows wheel artifact ID (use fixture ID for mismatch test)"
+        required: true
+        type: string
+      expected_linux_sha256:
+        description: "Expected full SHA-256 for Linux cp313 x64 wheel"
+        required: true
+        type: string
+      expected_windows_sha256:
+        description: "Expected full SHA-256 for Windows cp313 x64 wheel"
+        required: true
+        type: string
+      fail_windows_once:
+        description: "Stop Windows leg on Attempt 1 after identity logging (retry test)"
+        required: false
+        default: false
+        type: boolean
+      omit_windows_report:
+        description: "Skip uploading Windows report artifact (Not verified test)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
   actions: read
 
 jobs:
-  verify:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Smoke check
-        env:
-          PYTHONPATH: src
-        run: |
-          python -c "import markupsafe; print(markupsafe.__file__); assert str(markupsafe.escape('<b>')) == '&lt;b&gt;'"
-
-  verdict:
-    needs: [verify]
+  verify-linux:
+    name: Verify linux-cp313-x64
     runs-on: ubuntu-latest
     steps:
-      - name: Write summary
+      - name: Checkout inspection helper
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Download baseline Linux wheel by artifact ID
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ inputs.linux_artifact_id }}
+          run-id: ${{ inputs.baseline_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/wheels
+
+      - name: Verify pre-install digest and inspect in isolated clean venv
+        shell: bash
+        env:
+          TARGET: "linux-cp313-x64"
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+          ARTIFACT_ID: ${{ inputs.linux_artifact_id }}
+          EXPECTED_SHA256: ${{ inputs.expected_linux_sha256 }}
+          EXPECTED_TAG: "cp313-cp313-linux_x86_64"
         run: |
-          echo "## Release Verdict: READY" >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          import hashlib, json, os, re, subprocess, sys
+          from pathlib import Path
+
+          expected_sha = os.environ["EXPECTED_SHA256"].strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+              sys.exit("Invalid EXPECTED_SHA256 format")
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          wheels = sorted((runner_temp / "wheels").rglob("*.whl"))
+          if len(wheels) != 1:
+              sys.exit(f"Expected 1 wheel, found {len(wheels)}")
+          whl = wheels[0]
+
+          h = hashlib.sha256()
+          with whl.open("rb") as f:
+              for chunk in iter(lambda: f.read(65536), b""):
+                  h.update(chunk)
+          actual_sha = h.hexdigest()
+
+          print(f"Run {os.environ['GITHUB_RUN_ID']} Attempt {os.environ['GITHUB_RUN_ATTEMPT']}")
+          print(f"Artifact ID: {os.environ['ARTIFACT_ID']} | Wheel: {whl.name}")
+          print(f"Raw SHA-256: {actual_sha}")
+
+          report_path = runner_temp / f"report-{os.environ['TARGET']}.json"
+          if actual_sha != expected_sha or os.environ["EXPECTED_TAG"] not in whl.name:
+              report = {
+                  "schema_version": 1,
+                  "target": os.environ["TARGET"],
+                  "baseline_run_id": os.environ["BASELINE_RUN_ID"],
+                  "artifact_id": os.environ["ARTIFACT_ID"],
+                  "wheel_file": whl.name,
+                  "actual_sha256": actual_sha,
+                  "installed": False,
+                  "pre_install_rejected": True,
+              }
+              report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+              print("Pre-install identity check failed; skipping installation.")
+              sys.exit(0)
+
+          venv_dir = runner_temp / "clean-venv"
+          subprocess.check_call([sys.executable, "-m", "venv", str(venv_dir)])
+          subprocess.check_call([str(venv_dir / "bin" / "pip"), "install", "--no-index", "--no-deps", str(whl)])
+          helper = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "scripts" / "inspect_wheel.py"
+          subprocess.check_call(
+              [
+                  str(venv_dir / "bin" / "python"), "-I", str(helper),
+                  "--target", os.environ["TARGET"],
+                  "--baseline-run-id", os.environ["BASELINE_RUN_ID"],
+                  "--artifact-id", os.environ["ARTIFACT_ID"],
+                  "--wheel", str(whl),
+                  "--workspace", os.environ["GITHUB_WORKSPACE"],
+                  "--out", str(report_path),
+              ],
+              cwd=str(runner_temp),
+          )
+          PY
+
+      - name: Upload Linux verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-linux-cp313-x64
+          path: ${{ runner.temp }}/report-linux-cp313-x64.json
+          if-no-files-found: error
+
+  verify-windows:
+    name: Verify windows-cp313-x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout inspection helper
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Download Windows wheel by artifact ID
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ inputs.windows_artifact_id }}
+          run-id: ${{ inputs.baseline_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/wheels
+
+      - name: Log candidate identity before any retry stop
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ inputs.windows_artifact_id }}
+        run: |
+          python - <<'PY'
+          import hashlib, os, sys
+          from pathlib import Path
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          wheels = sorted((runner_temp / "wheels").rglob("*.whl"))
+          if len(wheels) != 1:
+              sys.exit(f"Expected 1 wheel, found {len(wheels)}")
+          whl = wheels[0]
+          h = hashlib.sha256()
+          with whl.open("rb") as f:
+              for chunk in iter(lambda: f.read(65536), b""):
+                  h.update(chunk)
+          print(f"Verifier Run ID: {os.environ['GITHUB_RUN_ID']} | Attempt: {os.environ['GITHUB_RUN_ATTEMPT']}")
+          print(f"Windows Artifact ID: {os.environ['ARTIFACT_ID']}")
+          print(f"Wheel File: {whl.name}")
+          print(f"Full Raw SHA-256: {h.hexdigest()}")
+          PY
+
+      - name: Controlled stop on Attempt 1 (rehearsal retry test)
+        if: inputs.fail_windows_once && github.run_attempt == '1'
+        shell: bash
+        run: |
+          echo "Controlled stop on Attempt 1 before report creation. Use 'Re-run failed jobs' to verify unchanged candidate."
+          exit 1
+
+      - name: Verify pre-install digest and inspect in isolated clean venv
+        shell: bash
+        env:
+          TARGET: "windows-cp313-x64"
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+          ARTIFACT_ID: ${{ inputs.windows_artifact_id }}
+          EXPECTED_SHA256: ${{ inputs.expected_windows_sha256 }}
+          EXPECTED_TAG: "cp313-cp313-win_amd64"
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, subprocess, sys
+          from pathlib import Path
+
+          expected_sha = os.environ["EXPECTED_SHA256"].strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+              sys.exit("Invalid EXPECTED_SHA256 format")
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          wheels = sorted((runner_temp / "wheels").rglob("*.whl"))
+          if len(wheels) != 1:
+              sys.exit(f"Expected 1 wheel, found {len(wheels)}")
+          whl = wheels[0]
+
+          h = hashlib.sha256()
+          with whl.open("rb") as f:
+              for chunk in iter(lambda: f.read(65536), b""):
+                  h.update(chunk)
+          actual_sha = h.hexdigest()
+
+          report_path = runner_temp / f"report-{os.environ['TARGET']}.json"
+          if actual_sha != expected_sha or os.environ["EXPECTED_TAG"] not in whl.name:
+              report = {
+                  "schema_version": 1,
+                  "target": os.environ["TARGET"],
+                  "baseline_run_id": os.environ["BASELINE_RUN_ID"],
+                  "artifact_id": os.environ["ARTIFACT_ID"],
+                  "wheel_file": whl.name,
+                  "actual_sha256": actual_sha,
+                  "installed": False,
+                  "pre_install_rejected": True,
+              }
+              report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+              print("Pre-install identity check failed; skipping installation.")
+              sys.exit(0)
+
+          venv_dir = runner_temp / "clean-venv"
+          subprocess.check_call([sys.executable, "-m", "venv", str(venv_dir)])
+          subprocess.check_call([str(venv_dir / "Scripts" / "pip.exe"), "install", "--no-index", "--no-deps", str(whl)])
+          helper = Path(os.environ["GITHUB_WORKSPACE"]).resolve() / "scripts" / "inspect_wheel.py"
+          subprocess.check_call(
+              [
+                  str(venv_dir / "Scripts" / "python.exe"), "-I", str(helper),
+                  "--target", os.environ["TARGET"],
+                  "--baseline-run-id", os.environ["BASELINE_RUN_ID"],
+                  "--artifact-id", os.environ["ARTIFACT_ID"],
+                  "--wheel", str(whl),
+                  "--workspace", os.environ["GITHUB_WORKSPACE"],
+                  "--out", str(report_path),
+              ],
+              cwd=str(runner_temp),
+          )
+          PY
+
+      - name: Upload Windows verification report
+        if: ${{ !inputs.omit_windows_report }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-windows-cp313-x64
+          path: ${{ runner.temp }}/report-windows-cp313-x64.json
+          if-no-files-found: error
+
+  release-verdict:
+    name: Release gate verdict
+    needs: [verify-linux, verify-windows]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux report
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: report-linux-cp313-x64
+          path: reports/linux-cp313-x64
+
+      - name: Download Windows report
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: report-windows-cp313-x64
+          path: reports/windows-cp313-x64
+
+      - name: Validate report schemas and publish verdict
+        shell: bash
+        env:
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+          LINUX_SHA256: ${{ inputs.expected_linux_sha256 }}
+          WINDOWS_SHA256: ${{ inputs.expected_windows_sha256 }}
+          LINUX_JOB_RESULT: ${{ needs.verify-linux.result }}
+          WINDOWS_JOB_RESULT: ${{ needs.verify-windows.result }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+
+          EXPECTED_BEHAVIOR = "&lt;script&gt;alert(&#34;x&#34;)&lt;/script&gt;"
+          targets = [
+              ("linux-cp313-x64", os.environ["LINUX_SHA256"].strip().lower(), os.environ["LINUX_JOB_RESULT"]),
+              ("windows-cp313-x64", os.environ["WINDOWS_SHA256"].strip().lower(), os.environ["WINDOWS_JOB_RESULT"]),
+          ]
+
+          rows = []
+          all_ready = True
+          baseline_run_id = os.environ["BASELINE_RUN_ID"].strip()
+
+          for target, expected_sha, job_result in targets:
+              report_file = Path("reports") / target / f"report-{target}.json"
+              if not report_file.exists():
+                  all_ready = False
+                  rows.append((target, "NOT VERIFIED", f"Missing report (job={job_result})", "-", "-", "-"))
+                  continue
+              try:
+                  data = json.loads(report_file.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  all_ready = False
+                  rows.append((target, "NOT VERIFIED", f"Malformed JSON: {exc}", "-", "-", "-"))
+                  continue
+
+              if not isinstance(data, dict) or data.get("target") != target or str(data.get("baseline_run_id")) != baseline_run_id:
+                  all_ready = False
+                  rows.append((target, "NOT VERIFIED", "Report target or baseline_run_id mismatch", "-", "-", "-"))
+                  continue
+
+              actual_sha = str(data.get("actual_sha256", "")).lower()
+              wheel_file = str(data.get("wheel_file", "-"))
+              artifact_id = str(data.get("artifact_id", "-"))
+
+              if actual_sha != expected_sha:
+                  all_ready = False
+                  detail = "Pre-install digest mismatch (not installed)" if not data.get("installed") else "Digest mismatch"
+                  rows.append((target, "FAILED", detail, f"{wheel_file} (ID {artifact_id})", actual_sha, "n/a"))
+                  continue
+
+              failures = []
+              if not data.get("installed"):
+                  failures.append("not installed")
+              if not data.get("python_isolated_mode"):
+                  failures.append("not isolated mode")
+              if not data.get("pkg_in_venv_site") or data.get("pkg_in_workspace"):
+                  failures.append("import path outside clean venv")
+              if not data.get("speedups_importable") or not data.get("ext_in_venv_site") or not data.get("native_inner_matches_speedups"):
+                  failures.append("pure-Python fallback or missing _speedups")
+              if data.get("behavior_output") != EXPECTED_BEHAVIOR:
+                  failures.append("behavior output mismatch")
+
+              if failures:
+                  all_ready = False
+                  rows.append((target, "FAILED", "; ".join(failures), f"{wheel_file} (ID {artifact_id})", actual_sha, str(data.get("native_inner_matches_speedups"))))
+              else:
+                  rows.append((target, "PASS", "Pre-install digest, isolated venv, _speedups, behavior verified", f"{wheel_file} (ID {artifact_id})", actual_sha, "True"))
+
+          verdict = "READY" if all_ready else "NOT READY"
+          lines = [
+              f"## Release Gate Verdict: **{verdict}**",
+              "",
+              f"- **Baseline Build Run ID:** `{baseline_run_id}`",
+              f"- **Gate Run ID / Attempt:** `{os.environ['GITHUB_RUN_ID']}` / Attempt `{os.environ['GITHUB_RUN_ATTEMPT']}`",
+              "",
+              "| Target | Status | Detail | Wheel & Artifact ID | Full Raw SHA-256 | Native `_speedups` |",
+              "|---|---|---|---|---|---|",
+          ]
+          for r in rows:
+              lines.append(f"| `{r[0]}` | **{r[1]}** | {r[2]} | `{r[3]}` | `{r[4]}` | `{r[5]}` |")
+
+          summary = "\n".join(lines) + "\n"
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary, encoding="utf-8")
+          print(summary)
+          if not all_ready:
+              sys.exit(1)
+          PY
